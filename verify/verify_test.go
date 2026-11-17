@@ -1167,7 +1167,14 @@ func TestAttestationCertificateFetching(t *testing.T) {
 			wantChain := attestation.CertificateChain
 			productLine := test.GetProductLine()
 			report := attestation.Report
-			vcekURL := kds.VCEKCertURL(productLine, report.ChipId, kds.DecomposeTCBVersionV0(report.ReportedTcb))
+			tcb, err := kds.DecomposeProductTCB(productLine, report.ReportedTcb)
+			if err != nil {
+				t.Fatalf("kds.DecomposeProductTCB(%q, 0x%x) failed: %v", productLine, report.ReportedTcb, err)
+			}
+			vcekURL, err := kds.VCEKCertURL(productLine, report.ChipId, tcb)
+			if err != nil {
+				t.Fatalf("kds.VCEKCertURL(%q, %x, %#v) failed: %v", productLine, report.ChipId, tcb, err)
+			}
 			wantURLs := []string{vcekURL}
 			if tc.Reconstruct {
 				wantURLs = []string{kds.ProductCertChainURL(abi.VcekReportSigner, productLine)}
@@ -1339,8 +1346,12 @@ func FuzzSnpAttestation(f *testing.F) {
 	// getter returns testdata.VcekBytes for that URL and a 404 error for every other URL.
 	// The report in both seeds is version 2, which has no CPUID family/model/stepping field.
 	// When the product is unknown, SnpAttestation defaults to Milan-B1 and requests the Milan URL.
+	vcekURL, err := kds.VCEKCertURL("Milan", report.GetChipId(), kds.DecomposeTCBVersionV0(report.GetReportedTcb()))
+	if err != nil {
+		f.Fatalf("Setup: kds.VCEKCertURL(%q, %x, ...) failed: %v", "Milan", report.GetChipId(), err)
+	}
 	getter := test.SimpleGetter(map[string][]byte{
-		kds.VCEKCertURL("Milan", report.GetChipId(), kds.DecomposeTCBVersionV0(report.GetReportedTcb())): testdata.VcekBytes,
+		vcekURL: testdata.VcekBytes,
 	})
 	// A fixed time inside the VCEK validity period keeps results the same after the VCEK expires.
 	now := vcek.NotBefore.Add(24 * time.Hour)
@@ -1400,5 +1411,92 @@ func TestSnpAttestationContextRevocation(t *testing.T) {
 
 	if err := SnpAttestationContext(ctx, attestation, options); !test.Match(err, context.Canceled.Error()) {
 		t.Errorf("SnpAttestationContext() = %v, want error containing %q", err, context.Canceled.Error())
+	}
+}
+
+func TestGetAttestationFromReportContext_TurinVCEKURL(t *testing.T) {
+	const turinFMS = 0x00b00f21
+	chipID := make([]byte, abi.ChipIDSize)
+	copy(chipID, []byte{0xfe, 0, 0, 0, 0, 0, 0, 0xc0})
+	tcb := kds.TCBVersionV1{FmcSpl: 1, BlSpl: 2, TeeSpl: 3, SnpSpl: 4, UcodeSpl: 5}
+	wantChainURL := "https://kdsintf.amd.com/vcek/v1/Turin/cert_chain"
+	wantVCEKURL := "https://kdsintf.amd.com/vcek/v1/Turin/fe000000000000c0?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5"
+	wantCert := []byte("fake-turin-vcek")
+
+	report := &spb.Report{
+		Cpuid1EaxFms: turinFMS,
+		ChipId:       chipID,
+		ReportedTcb:  tcb.Uint64(),
+	}
+	getter := &recordingCertGetter{getter: test.SimpleGetter(map[string][]byte{
+		wantChainURL: trust.AskArkTurinVcekBytes,
+		wantVCEKURL:  wantCert,
+	})}
+	got, err := GetAttestationFromReportContext(context.Background(), report, &Options{Getter: getter})
+	if err != nil {
+		t.Fatalf("GetAttestationFromReportContext(fms=0x%x, chipID=%x) failed: %v", turinFMS, chipID, err)
+	}
+	if diff := cmp.Diff([]string{wantChainURL, wantVCEKURL}, getter.urls); diff != "" {
+		t.Errorf("GetAttestationFromReportContext(fms=0x%x) requested URLs mismatch (-want +got):\n%s", turinFMS, diff)
+	}
+	if diff := cmp.Diff(wantCert, got.GetCertificateChain().GetVcekCert()); diff != "" {
+		t.Errorf("GetAttestationFromReportContext(fms=0x%x) VcekCert mismatch (-want +got):\n%s", turinFMS, diff)
+	}
+}
+
+func TestGetAttestationFromReportContext_UnknownProductError(t *testing.T) {
+	report := &spb.Report{Cpuid1EaxFms: 0x00c00f00, ChipId: make([]byte, abi.ChipIDSize)}
+	getter := &recordingCertGetter{getter: test.SimpleGetter(nil)}
+	got, err := GetAttestationFromReportContext(context.Background(), report, &Options{Getter: getter})
+	if err == nil { // if NO error
+		t.Fatalf("GetAttestationFromReportContext(fms=0x%x) = %+v, nil, want error", report.GetCpuid1EaxFms(), got)
+	}
+	var recreationErr *trust.AttestationRecreationErr
+	if errors.As(err, &recreationErr) {
+		t.Errorf("GetAttestationFromReportContext(fms=0x%x) = %v (%T), want non-*trust.AttestationRecreationErr", report.GetCpuid1EaxFms(), err, err)
+	}
+	if len(getter.urls) != 0 {
+		t.Errorf("GetAttestationFromReportContext(fms=0x%x) requested URLs %v, want none", report.GetCpuid1EaxFms(), getter.urls)
+	}
+}
+
+func TestSnpAttestationContext_VCEKURLErrors(t *testing.T) {
+	turinNonZeroTail := make([]byte, abi.ChipIDSize)
+	turinNonZeroTail[0] = 0xfe
+	turinNonZeroTail[8] = 0x01
+
+	tcs := []struct {
+		name   string
+		report *spb.Report
+	}{
+		{
+			name:   "unknown_product",
+			report: &spb.Report{Cpuid1EaxFms: 0x00c00f00, ChipId: make([]byte, abi.ChipIDSize)},
+		},
+		{
+			name:   "milan_8_byte_chip_id",
+			report: &spb.Report{Cpuid1EaxFms: 0x00a00f10, ChipId: make([]byte, 8)},
+		},
+		{
+			name:   "turin_nonzero_chip_id_tail",
+			report: &spb.Report{Cpuid1EaxFms: 0x00b00f21, ChipId: turinNonZeroTail},
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			attestation := &spb.Attestation{Report: tc.report}
+			getter := &recordingCertGetter{getter: test.SimpleGetter(nil)}
+			err := SnpAttestationContext(context.Background(), attestation, &Options{Getter: getter})
+			if err == nil { // if NO error
+				t.Fatalf("SnpAttestationContext(fms=0x%x, chipID=%x) = nil, want error", tc.report.GetCpuid1EaxFms(), tc.report.GetChipId())
+			}
+			var recreationErr *trust.AttestationRecreationErr
+			if errors.As(err, &recreationErr) {
+				t.Errorf("SnpAttestationContext(fms=0x%x, chipID=%x) = %v (%T), want non-*trust.AttestationRecreationErr", tc.report.GetCpuid1EaxFms(), tc.report.GetChipId(), err, err)
+			}
+			if len(getter.urls) != 0 {
+				t.Errorf("SnpAttestationContext(fms=0x%x, chipID=%x) requested URLs %v, want none", tc.report.GetCpuid1EaxFms(), tc.report.GetChipId(), getter.urls)
+			}
+		})
 	}
 }

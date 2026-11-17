@@ -783,6 +783,9 @@ func fillInAttestation(ctx context.Context, attestation *spb.Attestation, option
 		if getter == nil {
 			return fmt.Errorf("fetch ASK and ARK certificates: %w", ErrNoGetter)
 		}
+		if _, err := kds.ParseProductLine(productLine); err != nil {
+			return fmt.Errorf("resolve product line: %w", err)
+		}
 		askark, err := trust.GetProductChainContext(ctx, productLine, info.SigningKey, getter)
 		if err != nil {
 			return err
@@ -801,7 +804,14 @@ func fillInAttestation(ctx context.Context, attestation *spb.Attestation, option
 			if getter == nil {
 				return fmt.Errorf("fetch VCEK certificate: %w", ErrNoGetter)
 			}
-			vcekURL := kds.VCEKCertURL(productLine, report.GetChipId(), kds.DecomposeTCBVersionV0(report.GetReportedTcb()))
+			tcb, err := kds.DecomposeProductTCB(productLine, report.GetReportedTcb())
+			if err != nil {
+				return fmt.Errorf("decompose reported TCB: %w", err)
+			}
+			vcekURL, err := kds.VCEKCertURL(productLine, report.GetChipId(), tcb)
+			if err != nil {
+				return fmt.Errorf("build VCEK certificate URL: %w", err)
+			}
 			vcek, err := trust.GetWith(ctx, getter, vcekURL)
 			if err != nil {
 				return &trust.AttestationRecreationErr{
