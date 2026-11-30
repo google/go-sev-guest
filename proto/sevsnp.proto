@@ -94,6 +94,7 @@ message SevProduct {
     SEV_PRODUCT_MILAN = 1;
     SEV_PRODUCT_GENOA = 2;
     SEV_PRODUCT_TURIN = 3;
+    SEV_PRODUCT_SIENA = 4;
   }
 
   SevProductName name = 1;
