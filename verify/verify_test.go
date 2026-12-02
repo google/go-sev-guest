@@ -1402,3 +1402,72 @@ func TestSnpAttestationContextRevocation(t *testing.T) {
 		t.Errorf("SnpAttestationContext() = %v, want error containing %q", err, context.Canceled.Error())
 	}
 }
+
+func TestVerifyCRLErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		certs   *trust.ProductCerts
+		crl     *x509.RevocationList
+		wantErr string
+	}{
+		{
+			name:    "NilCRL",
+			certs:   &trust.ProductCerts{Ark: &x509.Certificate{}, Ask: &x509.Certificate{}},
+			crl:     nil,
+			wantErr: "CRL not set",
+		},
+		{
+			name:    "NilCerts",
+			certs:   nil,
+			crl:     &x509.RevocationList{},
+			wantErr: "missing ARK",
+		},
+		{
+			name:    "MissingARK",
+			certs:   &trust.ProductCerts{Ask: &x509.Certificate{}},
+			crl:     &x509.RevocationList{},
+			wantErr: "missing ARK",
+		},
+		{
+			name:    "MissingASK",
+			certs:   &trust.ProductCerts{Ark: &x509.Certificate{}},
+			crl:     &x509.RevocationList{},
+			wantErr: "missing ASK",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := verifyCRL(tc.certs, tc.crl); !test.Match(err, tc.wantErr) {
+				t.Errorf("verifyCRL() = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestGetCrlAndCheckRootInvalidCRLNotCached(t *testing.T) {
+	signMu.Do(initSigner)
+	now := time.Now()
+	template := &x509.RevocationList{
+		SignatureAlgorithm: x509.SHA384WithRSAPSS,
+		Number:             big.NewInt(1),
+		ThisUpdate:         now.Add(-time.Hour),
+		NextUpdate:         now.Add(time.Hour),
+	}
+	goodCRL, err := x509.CreateRevocationList(crand.Reader, template, signer.Ark, signer.Keys.Ark)
+	if err != nil {
+		t.Fatalf("Setup: CreateRevocationList() failed: %v", err)
+	}
+	badCRL := append([]byte(nil), goodCRL...)
+	badCRL[len(badCRL)-1] ^= 1
+	url := signer.Ask.CRLDistributionPoints[0]
+	root := trust.AMDRootCertsProduct(test.GetProductLine())
+	root.ProductCerts = &trust.ProductCerts{Ark: signer.Ark, Ask: signer.Ask}
+
+	if _, err := GetCrlAndCheckRoot(root, &Options{Now: now, Getter: test.SimpleGetter(map[string][]byte{url: badCRL})}); !test.Match(err, "CRL is not signed by ARK") {
+		t.Fatalf("first GetCrlAndCheckRoot() = _, %v, want error containing %q", err, "CRL is not signed by ARK")
+	}
+	if _, err := GetCrlAndCheckRoot(root, &Options{Now: now, Getter: test.SimpleGetter(map[string][]byte{url: goodCRL})}); err != nil {
+		t.Errorf("second GetCrlAndCheckRoot() = _, %v, want nil", err)
+	}
+}
