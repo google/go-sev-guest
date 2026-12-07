@@ -585,6 +585,9 @@ func kdsOidMapToExtensions(exts map[kdsOID]*pkix.Extension) (*Extensions, error)
 	if err := asn1U8(exts[kdsStructVersion], "StructVersion", &result.StructVersion); err != nil {
 		return nil, err
 	}
+	if result.StructVersion != 0 {
+		return nil, fmt.Errorf("unsupported V[CL]EK certificate structVersion: %d", result.StructVersion)
+	}
 	if err := asn1IA5String(exts[kdsProductName1], "ProductName1", &result.ProductName); err != nil {
 		return nil, err
 	}

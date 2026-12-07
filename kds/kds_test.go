@@ -15,6 +15,8 @@
 package kds
 
 import (
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -1120,5 +1122,19 @@ func TestParseProductTCB(t *testing.T) {
 func TestParseProductTCB_Unknown(t *testing.T) {
 	if _, err := ParseProductTCB("Unknown", url.Values{}); err == nil {
 		t.Errorf("ParseProductTCB(Unknown) expected error, got nil")
+	}
+}
+
+func TestKdsOidMapToExtensions_UnsupportedStructVersion(t *testing.T) {
+	version, err := asn1.Marshal(2)
+	if err != nil {
+		t.Fatalf("asn1.Marshal(2) = %v, %v, want nil error", version, err)
+	}
+	// The map holds only structVersion to prove that the parser rejects an unsupported version before it reads any other extension.
+	exts := map[kdsOID]*pkix.Extension{kdsStructVersion: {Value: version}}
+	wantErr := "unsupported V[CL]EK certificate structVersion: 2"
+	got, err := kdsOidMapToExtensions(exts)
+	if err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("kdsOidMapToExtensions() = %+v, %v, want error containing %q", got, err, wantErr)
 	}
 }
