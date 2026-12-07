@@ -17,6 +17,7 @@ package testing
 import (
 	"bytes"
 	"crypto/x509"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,5 +120,32 @@ func TestCertificatesExtras(t *testing.T) {
 	}
 	if !hasXtra {
 		t.Errorf("fake certs missing extra cert")
+	}
+}
+
+func TestCustomExtensionsV1HWIDErrors(t *testing.T) {
+	tcs := []struct {
+		name    string
+		hwid    []byte
+		wantErr string
+	}{
+		{
+			name:    "4_byte_hwid",
+			hwid:    []byte{1, 2, 3, 4},
+			wantErr: "HWID size is 4, want 8",
+		},
+		{
+			name:    "64_byte_hwid",
+			hwid:    []byte{0: 1, 63: 64},
+			wantErr: "HWID size is 64, want 8",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CustomExtensionsV1(kds.TCBVersionV1{}, tc.hwid, "", "Turin-B0")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("CustomExtensionsV1(TCBVersionV1{}, %x, \"\", \"Turin-B0\") = %v, %v, want error containing %q", tc.hwid, got, err, tc.wantErr)
+			}
+		})
 	}
 }
