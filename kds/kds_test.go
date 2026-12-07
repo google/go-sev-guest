@@ -15,6 +15,8 @@
 package kds
 
 import (
+	"crypto/x509"
+	"encoding/asn1"
 	"encoding/hex"
 	"fmt"
 	"net/url"
@@ -24,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-sev-guest/abi"
 	pb "github.com/google/go-sev-guest/proto/sevsnp"
+	"github.com/google/go-sev-guest/verify/testdata"
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -1120,5 +1123,24 @@ func TestParseProductTCB(t *testing.T) {
 func TestParseProductTCB_Unknown(t *testing.T) {
 	if _, err := ParseProductTCB("Unknown", url.Values{}); err == nil {
 		t.Errorf("ParseProductTCB(Unknown) expected error, got nil")
+	}
+}
+
+func TestVcekCertificateExtensions_UnsupportedStructVersion(t *testing.T) {
+	cert, err := x509.ParseCertificate(testdata.VcekBytes)
+	if err != nil {
+		t.Fatalf("x509.ParseCertificate(testdata.VcekBytes) failed: %v", err)
+	}
+	version, err := asn1.Marshal(2)
+	if err != nil {
+		t.Fatalf("asn1.Marshal(2) failed: %v", err)
+	}
+	for i := range cert.Extensions {
+		if cert.Extensions[i].Id.Equal(OidStructVersion) {
+			cert.Extensions[i].Value = version
+		}
+	}
+	if got, err := VcekCertificateExtensions(cert); err == nil {
+		t.Errorf("VcekCertificateExtensions(Milan VCEK with structVersion 2) = %+v, nil, want error", got)
 	}
 }
