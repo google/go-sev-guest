@@ -66,7 +66,7 @@ var (
 	AskArkTurinVcekBytes []byte
 
 	// AskArkTurinVlekBytes is a CA bundle for VLEK certs on Turin.
-	// source: https://kdsintf.amd.com/vcek/v1/Turin/cert_chain
+	// source: https://kdsintf.amd.com/vlek/v1/Turin/cert_chain
 	//go:embed ask_ark_turin_vlek.pem
 	AskArkTurinVlekBytes []byte
 )

@@ -268,3 +268,38 @@ func FuzzParseCert(f *testing.F) {
 		_, _ = trust.ParseCert(data)
 	})
 }
+
+func TestEmbeddedProductCerts(t *testing.T) {
+	tcs := []struct {
+		name string
+		data []byte
+		vlek bool
+	}{
+		{name: "Milan VCEK", data: trust.AskArkMilanVcekBytes},
+		{name: "Milan VLEK", data: trust.AskArkMilanVlekBytes, vlek: true},
+		{name: "Genoa VCEK", data: trust.AskArkGenoaVcekBytes},
+		{name: "Genoa VLEK", data: trust.AskArkGenoaVlekBytes, vlek: true},
+		{name: "Turin VCEK", data: trust.AskArkTurinVcekBytes},
+		{name: "Turin VLEK", data: trust.AskArkTurinVlekBytes, vlek: true},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			certs := &trust.ProductCerts{}
+			if err := certs.FromKDSCertBytes(tc.data); err != nil {
+				t.Fatalf("FromKDSCertBytes() = %v, want nil", err)
+			}
+			if certs.Ark == nil {
+				t.Error("ARK is nil")
+			}
+			if tc.vlek {
+				if certs.Asvk == nil || certs.Ask != nil {
+					t.Errorf("got ASK %v, ASVK %v, want only an ASVK", certs.Ask != nil, certs.Asvk != nil)
+				}
+			} else {
+				if certs.Ask == nil || certs.Asvk != nil {
+					t.Errorf("got ASK %v, ASVK %v, want only an ASK", certs.Ask != nil, certs.Asvk != nil)
+				}
+			}
+		})
+	}
+}
