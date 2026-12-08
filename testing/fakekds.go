@@ -180,7 +180,7 @@ func (f *FakeKDS) Get(url string) ([]byte, error) {
 		case kds.VlekCertFunction:
 			return []byte(bundles.VlekBundle), nil
 		default:
-			return nil, fmt.Errorf("internal: unsupperted key type for fake bundles: %q", key)
+			return nil, fmt.Errorf("internal: unsupperted key type for fake bundles: %v", key)
 		}
 	}
 	vcek, err := kds.ParseVCEKCertURL(url)
