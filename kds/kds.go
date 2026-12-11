@@ -608,32 +608,41 @@ func kdsOidMapToExtensions(exts map[kdsOID]*pkix.Extension) (*Extensions, error)
 			return nil, fmt.Errorf("certificate has both HWID (%s) and CSP_ID (%s) extensions", hex.EncodeToString(result.HWID), result.CspID)
 		}
 	}
+	tcb, err := parseTCBVersionV0Extensions(exts)
+	if err != nil {
+		return nil, err
+	}
+	result.TCBVersion = tcb
+	return &result, nil
+}
+
+func parseTCBVersionV0Extensions(exts map[kdsOID]*pkix.Extension) (TCBVersionV0, error) {
 	var blspl, snpspl, teespl, spl4, spl5, spl6, spl7, ucodespl uint8
 	if err := asn1U8(exts[kdsBlSpl], "BlSpl", &blspl); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
 	if err := asn1U8(exts[kdsTeeSpl], "TeeSpl", &teespl); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
 	if err := asn1U8(exts[kdsSnpSpl], "SnpSpl", &snpspl); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
 	if err := asn1U8(exts[kdsSpl4], "Spl4", &spl4); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
 	if err := asn1U8(exts[kdsSpl5], "Spl5", &spl5); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
 	if err := asn1U8(exts[kdsSpl6], "Spl6", &spl6); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
 	if err := asn1U8(exts[kdsSpl7], "Spl7", &spl7); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
 	if err := asn1U8(exts[kdsUcodeSpl], "UcodeSpl", &ucodespl); err != nil {
-		return nil, err
+		return TCBVersionV0{}, err
 	}
-	result.TCBVersion = TCBVersionV0{
+	return TCBVersionV0{
 		BlSpl:    blspl,
 		TeeSpl:   teespl,
 		Spl4:     spl4,
@@ -642,8 +651,7 @@ func kdsOidMapToExtensions(exts map[kdsOID]*pkix.Extension) (*Extensions, error)
 		Spl7:     spl7,
 		SnpSpl:   snpspl,
 		UcodeSpl: ucodespl,
-	}
-	return &result, nil
+	}, nil
 }
 
 // preEndorsementKeyCertificateExtensions returns the x509v3 extensions from the KDS specification interpreted
