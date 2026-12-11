@@ -275,7 +275,7 @@ func GetCrlAndCheckRootContext(ctx context.Context, r *trust.AMDRootCerts, opts 
 		now = time.Now()
 	}
 	if r.CRL != nil && now.Before(r.CRL.NextUpdate) {
-		if err := verifyCRL(r); err != nil {
+		if err := verifyCRL(r.ProductCerts, r.CRL); err != nil {
 			return nil, err
 		}
 		return r.CRL, nil
@@ -296,32 +296,31 @@ func GetCrlAndCheckRootContext(ctx context.Context, r *trust.AMDRootCerts, opts 
 			errs = multierr.Append(errs, err)
 			continue
 		}
-		r.CRL = crl
-		if err := verifyCRL(r); err != nil {
+		if err := verifyCRL(r.ProductCerts, crl); err != nil {
 			return nil, err
 		}
+		r.CRL = crl
 		return r.CRL, nil
 	}
 	return nil, CRLUnavailableErr{multierr.Append(errs, errors.New("could not fetch product CRL"))}
 }
 
-// verifyCRL checks that the VCEK CRL is signed by the ARK. Must be called after r.CRL is set and while
-// r.Mu is held.
-func verifyCRL(r *trust.AMDRootCerts) error {
-	if r.CRL == nil {
+// verifyCRL checks that crl is signed by certs.Ark and does not revoke certs.Ask.
+func verifyCRL(certs *trust.ProductCerts, crl *x509.RevocationList) error {
+	if crl == nil {
 		return errors.New("internal error: CRL not set")
 	}
-	if r.ProductCerts.Ark == nil {
+	if certs == nil || certs.Ark == nil {
 		return errors.New("missing ARK x509 certificate to check CRL validity")
 	}
-	if r.ProductCerts.Ask == nil {
+	if certs.Ask == nil {
 		return errors.New("missing ASK x509 certificate to check intermediate key validity")
 	}
-	if err := r.CRL.CheckSignatureFrom(r.ProductCerts.Ark); err != nil {
+	if err := crl.CheckSignatureFrom(certs.Ark); err != nil {
 		return fmt.Errorf("CRL is not signed by ARK: %v", err)
 	}
-	for _, bad := range r.CRL.RevokedCertificates {
-		if r.ProductCerts.Ask.SerialNumber.Cmp(bad.SerialNumber) == 0 {
+	for _, bad := range crl.RevokedCertificates {
+		if certs.Ask.SerialNumber.Cmp(bad.SerialNumber) == 0 {
 			return fmt.Errorf("ASK was revoked at %v", bad.RevocationTime)
 		}
 		// From offline discussions with AMD, we don't expect them to ever explicitly revoke a VCEK
