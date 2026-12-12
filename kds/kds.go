@@ -953,6 +953,10 @@ func ProductLine(product *pb.SevProduct) string {
 		return "Milan"
 	case pb.SevProduct_SEV_PRODUCT_GENOA:
 		return "Genoa"
+	case pb.SevProduct_SEV_PRODUCT_SIENA:
+		// Siena uses the Genoa ARK and ASK (AMD Publication #57230 Table 4, note 2), and the
+		// KDS serves Siena VCEK certificates under the Genoa product line.
+		return "Genoa"
 	case pb.SevProduct_SEV_PRODUCT_TURIN:
 		return "Turin"
 	default:

@@ -265,6 +265,41 @@ func TestProductName(t *testing.T) {
 	}
 }
 
+func TestProductLine(t *testing.T) {
+	tcs := []struct {
+		name pb.SevProduct_SevProductName
+		want string
+	}{
+		{name: pb.SevProduct_SEV_PRODUCT_MILAN, want: "Milan"},
+		{name: pb.SevProduct_SEV_PRODUCT_GENOA, want: "Genoa"},
+		{name: pb.SevProduct_SEV_PRODUCT_SIENA, want: "Genoa"},
+		{name: pb.SevProduct_SEV_PRODUCT_TURIN, want: "Turin"},
+		{name: pb.SevProduct_SEV_PRODUCT_UNKNOWN, want: "Unknown"},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name.String(), func(t *testing.T) {
+			if got := ProductLine(&pb.SevProduct{Name: tc.name}); got != tc.want {
+				t.Errorf("ProductLine(%v) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSienaProductLineFromFms(t *testing.T) {
+	// CPUID 0x00AA0F02 from an EPYC 8124P (Siena).
+	productLine := ProductLineFromFms(0x00aa0f02)
+	if productLine != "Genoa" {
+		t.Fatalf("ProductLineFromFms(0x00aa0f02) = %q, want \"Genoa\"", productLine)
+	}
+	if v, err := StructVersionForProductLine(productLine); err != nil || v != 0 {
+		t.Errorf("StructVersionForProductLine(%q) = %d, %v, want 0, nil", productLine, v, err)
+	}
+	want := "https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain"
+	if got := ProductCertChainURL(abi.VcekReportSigner, productLine); got != want {
+		t.Errorf("ProductCertChainURL(VCEK, %q) = %q, want %q", productLine, got, want)
+	}
+}
+
 func TestParseProductName(t *testing.T) {
 	tcs := []struct {
 		name    string
