@@ -398,6 +398,8 @@ func TestCRLRootValidity(t *testing.T) {
 	afterCreation := now.Add(1 * time.Minute)
 	template := &x509.RevocationList{
 		SignatureAlgorithm: x509.SHA384WithRSAPSS,
+		ThisUpdate:         now,
+		NextUpdate:         now.Add(24 * time.Hour),
 		RevokedCertificates: []pkix.RevokedCertificate{
 			// The default fake VCEK serial number is 0.
 			{SerialNumber: big.NewInt(0), RevocationTime: afterCreation},
@@ -430,7 +432,7 @@ func TestCRLRootValidity(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			wantErr := "CRL is not signed by ARK"
-			if err := vcekNotRevoked(root, signer2.Vcek, &Options{Getter: g2}); !test.Match(err, wantErr) {
+			if err := vcekNotRevoked(root, signer2.Vcek, &Options{Getter: g2, Now: afterCreation}); !test.Match(err, wantErr) {
 				t.Errorf("Bad Root: VcekNotRevoked(%v) did not error as expected. Got %v, want %v", signer.Vcek, err, wantErr)
 			}
 
@@ -441,7 +443,7 @@ func TestCRLRootValidity(t *testing.T) {
 				Ask: signer2.Ask,
 			}
 			wantErr2 := "ASK was revoked at 2022-06-14 12:01:00 +0000 UTC"
-			if err := vcekNotRevoked(root2, signer2.Vcek, &Options{Getter: g2}); !test.Match(err, wantErr2) {
+			if err := vcekNotRevoked(root2, signer2.Vcek, &Options{Getter: g2, Now: afterCreation}); !test.Match(err, wantErr2) {
 				t.Errorf("Bad ASK: VcekNotRevoked(%v) did not error as expected. Got %v, want %v", signer.Vcek, err, wantErr2)
 			}
 
@@ -1400,5 +1402,304 @@ func TestSnpAttestationContextRevocation(t *testing.T) {
 
 	if err := SnpAttestationContext(ctx, attestation, options); !test.Match(err, context.Canceled.Error()) {
 		t.Errorf("SnpAttestationContext() = %v, want error containing %q", err, context.Canceled.Error())
+	}
+}
+
+func createTestCRL(t *testing.T, thisUpdate, nextUpdate time.Time) ([]byte, *x509.RevocationList) {
+	t.Helper()
+	der, err := x509.CreateRevocationList(crand.Reader, &x509.RevocationList{
+		SignatureAlgorithm: x509.SHA384WithRSAPSS,
+		ThisUpdate:         thisUpdate,
+		NextUpdate:         nextUpdate,
+		Number:             big.NewInt(1),
+	}, signer.Ark, signer.Keys.Ark)
+	if err != nil {
+		t.Fatalf("Setup: CreateRevocationList() failed: %v", err)
+	}
+	crl, err := x509.ParseRevocationList(der)
+	if err != nil {
+		t.Fatalf("Setup: ParseRevocationList() failed: %v", err)
+	}
+	return der, crl
+}
+
+func TestGetCrlAndCheckRootFetchedCRLValid(t *testing.T) {
+	signMu.Do(initSigner)
+	now := time.Date(2022, time.June, 14, 12, 0, 0, 0, time.UTC)
+	wallNow := time.Now()
+	crlURL := signer.Ask.CRLDistributionPoints[0]
+
+	tests := []struct {
+		name       string
+		now        time.Time
+		thisUpdate time.Time
+		nextUpdate time.Time
+	}{
+		{
+			name:       "AtThisUpdate",
+			now:        now,
+			thisUpdate: now,
+			nextUpdate: now.Add(24 * time.Hour),
+		},
+		{
+			name:       "InsideWindow",
+			now:        now,
+			thisUpdate: now.Add(-time.Hour),
+			nextUpdate: now.Add(time.Hour),
+		},
+		{
+			name:       "ZeroNow",
+			thisUpdate: wallNow.Add(-time.Hour),
+			nextUpdate: wallNow.Add(time.Hour),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			der, _ := createTestCRL(t, tc.thisUpdate, tc.nextUpdate)
+			root := trust.AMDRootCertsProduct(test.GetProductLine())
+			root.ProductCerts = &trust.ProductCerts{
+				Ark: signer.Ark,
+				Ask: signer.Ask,
+			}
+			getter := test.SimpleGetter(map[string][]byte{crlURL: der})
+			got, err := GetCrlAndCheckRoot(root, &Options{Getter: getter, Now: tc.now})
+			if err != nil || got == nil || !bytes.Equal(got.Raw, der) {
+				t.Errorf("GetCrlAndCheckRoot() = %v, %v, want fetched CRL and nil error", got, err)
+			}
+		})
+	}
+}
+
+func TestGetCrlAndCheckRootFetchedCRLInvalid(t *testing.T) {
+	signMu.Do(initSigner)
+	now := time.Date(2022, time.June, 14, 12, 0, 0, 0, time.UTC)
+	wallNow := time.Now()
+	crlURL := signer.Ask.CRLDistributionPoints[0]
+
+	tests := []struct {
+		name       string
+		now        time.Time
+		thisUpdate time.Time
+		nextUpdate time.Time
+		wantErr    string
+	}{
+		{
+			name:       "NotYetValid",
+			now:        now,
+			thisUpdate: now.Add(time.Second),
+			nextUpdate: now.Add(24 * time.Hour),
+			wantErr:    "CRL is not yet valid",
+		},
+		{
+			name:       "ExpiredAtNextUpdate",
+			now:        now,
+			thisUpdate: now.Add(-24 * time.Hour),
+			nextUpdate: now,
+			wantErr:    "CRL is expired",
+		},
+		{
+			name:       "ExpiredBeforeNow",
+			now:        now,
+			thisUpdate: now.Add(-48 * time.Hour),
+			nextUpdate: now.Add(-24 * time.Hour),
+			wantErr:    "CRL is expired",
+		},
+		{
+			name:       "ZeroNowNotYetValid",
+			thisUpdate: wallNow.Add(time.Hour),
+			nextUpdate: wallNow.Add(24 * time.Hour),
+			wantErr:    "CRL is not yet valid",
+		},
+		{
+			name:       "ZeroNowExpired",
+			thisUpdate: wallNow.Add(-48 * time.Hour),
+			nextUpdate: wallNow.Add(-24 * time.Hour),
+			wantErr:    "CRL is expired",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			der, _ := createTestCRL(t, tc.thisUpdate, tc.nextUpdate)
+			root := trust.AMDRootCertsProduct(test.GetProductLine())
+			root.ProductCerts = &trust.ProductCerts{
+				Ark: signer.Ark,
+				Ask: signer.Ask,
+			}
+			getter := test.SimpleGetter(map[string][]byte{crlURL: der})
+			got, err := GetCrlAndCheckRoot(root, &Options{Getter: getter, Now: tc.now})
+			if got != nil || !test.Match(err, tc.wantErr) {
+				t.Errorf("GetCrlAndCheckRoot() = %v, %v, want nil and error containing %q", got, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestGetCrlAndCheckRootCachedCRLValid(t *testing.T) {
+	signMu.Do(initSigner)
+	now := time.Date(2022, time.June, 14, 12, 0, 0, 0, time.UTC)
+	wallNow := time.Now()
+
+	tests := []struct {
+		name       string
+		now        time.Time
+		thisUpdate time.Time
+		nextUpdate time.Time
+	}{
+		{
+			name:       "AtThisUpdate",
+			now:        now,
+			thisUpdate: now,
+			nextUpdate: now.Add(24 * time.Hour),
+		},
+		{
+			name:       "InsideWindow",
+			now:        now,
+			thisUpdate: now.Add(-time.Hour),
+			nextUpdate: now.Add(time.Hour),
+		},
+		{
+			name:       "ZeroNow",
+			thisUpdate: wallNow.Add(-time.Hour),
+			nextUpdate: wallNow.Add(time.Hour),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cachedCRL := createTestCRL(t, tc.thisUpdate, tc.nextUpdate)
+			root := trust.AMDRootCertsProduct(test.GetProductLine())
+			root.ProductCerts = &trust.ProductCerts{
+				Ark: signer.Ark,
+				Ask: signer.Ask,
+			}
+			root.CRL = cachedCRL
+
+			got, err := GetCrlAndCheckRoot(root, &Options{Now: tc.now})
+			if err != nil || got != cachedCRL {
+				t.Errorf("GetCrlAndCheckRoot() = %v, %v, want cached CRL and nil error", got, err)
+			}
+		})
+	}
+}
+
+func TestGetCrlAndCheckRootCachedCRLOutsideWindowNoGetter(t *testing.T) {
+	signMu.Do(initSigner)
+	now := time.Date(2022, time.June, 14, 12, 0, 0, 0, time.UTC)
+	wallNow := time.Now()
+
+	tests := []struct {
+		name       string
+		now        time.Time
+		thisUpdate time.Time
+		nextUpdate time.Time
+	}{
+		{
+			name:       "NotYetValid",
+			now:        now,
+			thisUpdate: now.Add(time.Second),
+			nextUpdate: now.Add(24 * time.Hour),
+		},
+		{
+			name:       "ExpiredAtNextUpdate",
+			now:        now,
+			thisUpdate: now.Add(-24 * time.Hour),
+			nextUpdate: now,
+		},
+		{
+			name:       "ExpiredBeforeNow",
+			now:        now,
+			thisUpdate: now.Add(-48 * time.Hour),
+			nextUpdate: now.Add(-24 * time.Hour),
+		},
+		{
+			name:       "ZeroNowNotYetValid",
+			thisUpdate: wallNow.Add(time.Hour),
+			nextUpdate: wallNow.Add(24 * time.Hour),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cachedCRL := createTestCRL(t, tc.thisUpdate, tc.nextUpdate)
+			root := trust.AMDRootCertsProduct(test.GetProductLine())
+			root.ProductCerts = &trust.ProductCerts{
+				Ark: signer.Ark,
+				Ask: signer.Ask,
+			}
+			root.CRL = cachedCRL
+
+			if got, err := GetCrlAndCheckRoot(root, &Options{Now: tc.now}); got != nil || !errors.Is(err, ErrNoGetter) {
+				t.Errorf("GetCrlAndCheckRoot() = %v, %v, want nil, %v", got, err, ErrNoGetter)
+			}
+		})
+	}
+}
+
+func TestGetCrlAndCheckRootCachedCRLOutsideWindowRefreshes(t *testing.T) {
+	signMu.Do(initSigner)
+	now := time.Date(2022, time.June, 14, 12, 0, 0, 0, time.UTC)
+	wallNow := time.Now()
+	crlURL := signer.Ask.CRLDistributionPoints[0]
+
+	tests := []struct {
+		name            string
+		now             time.Time
+		cachedThis      time.Time
+		cachedNext      time.Time
+		freshThisUpdate time.Time
+		freshNextUpdate time.Time
+	}{
+		{
+			name:            "NotYetValid",
+			now:             now,
+			cachedThis:      now.Add(time.Second),
+			cachedNext:      now.Add(24 * time.Hour),
+			freshThisUpdate: now.Add(-time.Hour),
+			freshNextUpdate: now.Add(time.Hour),
+		},
+		{
+			name:            "ExpiredAtNextUpdate",
+			now:             now,
+			cachedThis:      now.Add(-24 * time.Hour),
+			cachedNext:      now,
+			freshThisUpdate: now.Add(-time.Hour),
+			freshNextUpdate: now.Add(time.Hour),
+		},
+		{
+			name:            "ExpiredBeforeNow",
+			now:             now,
+			cachedThis:      now.Add(-48 * time.Hour),
+			cachedNext:      now.Add(-24 * time.Hour),
+			freshThisUpdate: now.Add(-time.Hour),
+			freshNextUpdate: now.Add(time.Hour),
+		},
+		{
+			name:            "ZeroNowNotYetValid",
+			cachedThis:      wallNow.Add(time.Hour),
+			cachedNext:      wallNow.Add(24 * time.Hour),
+			freshThisUpdate: wallNow.Add(-time.Hour),
+			freshNextUpdate: wallNow.Add(time.Hour),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, cachedCRL := createTestCRL(t, tc.cachedThis, tc.cachedNext)
+			root := trust.AMDRootCertsProduct(test.GetProductLine())
+			root.ProductCerts = &trust.ProductCerts{
+				Ark: signer.Ark,
+				Ask: signer.Ask,
+			}
+			root.CRL = cachedCRL
+
+			freshDER, _ := createTestCRL(t, tc.freshThisUpdate, tc.freshNextUpdate)
+			getter := test.SimpleGetter(map[string][]byte{crlURL: freshDER})
+			got, err := GetCrlAndCheckRoot(root, &Options{Getter: getter, Now: tc.now})
+			if err != nil || got == nil || !bytes.Equal(got.Raw, freshDER) {
+				t.Errorf("GetCrlAndCheckRoot() = %v, %v, want freshly fetched CRL and nil error", got, err)
+			}
+		})
 	}
 }
