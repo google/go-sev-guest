@@ -80,3 +80,125 @@ func TestVcekCertificateExtensions_MissingSPL(t *testing.T) {
 		})
 	}
 }
+
+func v1Extensions() []pkix.Extension {
+	return test.CustomExtensionsV1(kds.TCBVersionV1{}, make([]byte, 8), "", "Turin-B0")
+}
+
+func asn1Marshal(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := asn1.Marshal(v)
+	if err != nil {
+		t.Fatalf("asn1.Marshal(%v) failed: %v", v, err)
+	}
+	return b
+}
+
+func TestVcekCertificateExtensions_StructVersion1(t *testing.T) {
+	v1TCB := kds.TCBVersionV1{BlSpl: 1, TeeSpl: 2, SnpSpl: 3, FmcSpl: 4, Spl5: 5, Spl6: 6, Spl7: 7, UcodeSpl: 8}
+	v1HWID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+
+	tcs := []struct {
+		name string
+		exts []pkix.Extension
+		want *kds.Extensions
+	}{
+		{
+			name: "tagged_hwid",
+			exts: test.CustomExtensionsV1(v1TCB, v1HWID, "", "Turin-B0"),
+			want: &kds.Extensions{
+				StructVersion: 1,
+				ProductName:   "Turin-B0",
+				HWID:          v1HWID,
+				TCBVersion:    v1TCB,
+			},
+		},
+		{
+			// AMD KDS sends HWID bytes without an ASN.1 type tag.
+			name: "untagged_hwid",
+			exts: append(
+				withoutOID(test.CustomExtensionsV1(v1TCB, v1HWID, "", "Turin-B0"), kds.OidHwid),
+				pkix.Extension{Id: kds.OidHwid, Value: v1HWID},
+			),
+			want: &kds.Extensions{
+				StructVersion: 1,
+				ProductName:   "Turin-B0",
+				HWID:          v1HWID,
+				TCBVersion:    v1TCB,
+			},
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			cert := &x509.Certificate{Extensions: tc.exts}
+			got, err := kds.VcekCertificateExtensions(cert)
+			if err != nil {
+				t.Fatalf("kds.VcekCertificateExtensions(%s) failed: %v", tc.name, err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("kds.VcekCertificateExtensions(%s) mismatch (-want +got):\n%s", tc.name, diff)
+			}
+		})
+	}
+}
+
+func TestVlekCertificateExtensions_StructVersion1(t *testing.T) {
+	tcb := kds.TCBVersionV1{BlSpl: 1, TeeSpl: 2, SnpSpl: 3, FmcSpl: 4, Spl5: 5, Spl6: 6, Spl7: 7, UcodeSpl: 8}
+	exts := test.CustomExtensionsV1(tcb, nil, "test-csp", "Turin")
+	got, err := kds.VlekCertificateExtensions(&x509.Certificate{Extensions: exts})
+	if err != nil {
+		t.Fatalf("kds.VlekCertificateExtensions() failed: %v", err)
+	}
+	want := &kds.Extensions{
+		StructVersion: 1,
+		ProductName:   "Turin",
+		TCBVersion:    tcb,
+		CspID:         "test-csp",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("kds.VlekCertificateExtensions() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestVcekCertificateExtensions_StructVersion1Errors(t *testing.T) {
+	tcs := []struct {
+		name string
+		exts []pkix.Extension
+	}{
+		{
+			name: "struct_version_1_without_fmc_spl",
+			exts: withoutOID(v1Extensions(), kds.OidFmcSpl),
+		},
+		{
+			name: "struct_version_0_with_fmc_spl",
+			exts: append(
+				test.CustomExtensionsV0(kds.TCBVersionV0{}, make([]byte, 64), "", "Milan-B0"),
+				pkix.Extension{Id: kds.OidFmcSpl, Value: asn1Marshal(t, 1)},
+			),
+		},
+		{
+			name: "struct_version_1_with_spl4",
+			exts: append(v1Extensions(), pkix.Extension{Id: kds.OidSpl4, Value: asn1Marshal(t, 1)}),
+		},
+		{
+			name: "struct_version_1_4_byte_hwid",
+			exts: test.CustomExtensionsV1(kds.TCBVersionV1{}, make([]byte, 4), "", "Turin-B0"),
+		},
+		{
+			name: "struct_version_1_64_byte_hwid",
+			exts: append(withoutOID(v1Extensions(), kds.OidHwid), pkix.Extension{Id: kds.OidHwid, Value: make([]byte, 64)}),
+		},
+		{
+			name: "struct_version_1_without_hwid",
+			exts: withoutOID(v1Extensions(), kds.OidHwid),
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			cert := &x509.Certificate{Extensions: tc.exts}
+			if got, err := kds.VcekCertificateExtensions(cert); err == nil {
+				t.Errorf("kds.VcekCertificateExtensions(%s) = %+v, nil, want error", tc.name, got)
+			}
+		})
+	}
+}
