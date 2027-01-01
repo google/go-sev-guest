@@ -610,6 +610,29 @@ func TestSevProduct(t *testing.T) {
 			},
 		},
 		{
+			// Siena (EPYC 8004), as reported by an EPYC 8124P.
+			eax: 0x00aa0f02,
+			want: &spb.SevProduct{
+				Name:            spb.SevProduct_SEV_PRODUCT_SIENA,
+				MachineStepping: &wrapperspb.UInt32Value{Value: 2},
+			},
+		},
+		{
+			eax: 0x00aa0f00,
+			want: &spb.SevProduct{
+				Name:            spb.SevProduct_SEV_PRODUCT_SIENA,
+				MachineStepping: &wrapperspb.UInt32Value{Value: 0},
+			},
+		},
+		{
+			// Family 19h model A1h is not a known product.
+			eax: 0x00aa0f12,
+			want: &spb.SevProduct{
+				Name:            spb.SevProduct_SEV_PRODUCT_UNKNOWN,
+				MachineStepping: &wrapperspb.UInt32Value{Value: 0},
+			},
+		},
+		{
 			eax: 0x0b010f0,
 			want: &spb.SevProduct{
 				Name:            spb.SevProduct_SEV_PRODUCT_UNKNOWN,
@@ -677,6 +700,29 @@ func TestSevProduct(t *testing.T) {
 	}
 }
 
+func TestMaskedCpuid1EaxFromSevProduct(t *testing.T) {
+	tcs := []struct {
+		name spb.SevProduct_SevProductName
+		eax  uint32
+	}{
+		{name: spb.SevProduct_SEV_PRODUCT_MILAN, eax: 0x00a00f11},
+		{name: spb.SevProduct_SEV_PRODUCT_GENOA, eax: 0x00a10f11},
+		{name: spb.SevProduct_SEV_PRODUCT_SIENA, eax: 0x00aa0f02},
+		{name: spb.SevProduct_SEV_PRODUCT_TURIN, eax: 0x00b00f21},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name.String(), func(t *testing.T) {
+			product := SevProductFromCpuid1Eax(tc.eax)
+			if product.Name != tc.name {
+				t.Fatalf("SevProductFromCpuid1Eax(0x%x) = %v, want %v", tc.eax, product.Name, tc.name)
+			}
+			if got := MaskedCpuid1EaxFromSevProduct(product); got != tc.eax {
+				t.Errorf("MaskedCpuid1EaxFromSevProduct(%v) = 0x%x, want 0x%x", product, got, tc.eax)
+			}
+		})
+	}
+}
+
 func TestExtendedPlatformCertTableConservation(t *testing.T) {
 	// If VCEK is in the cert table, then the product info isn't added to the cert table.
 	table := testRawCertTable(t).table
@@ -714,6 +760,7 @@ func TestExtendedPlatformCertTable(t *testing.T) {
 		stepping uint32
 	}{
 		{name: "Genoa-B2", pname: spb.SevProduct_SEV_PRODUCT_GENOA, eax: 0x00a10f12, stepping: 2},
+		{name: "Siena", pname: spb.SevProduct_SEV_PRODUCT_SIENA, eax: 0x00aa0f02, stepping: 2},
 		{name: "Milan-B1", pname: spb.SevProduct_SEV_PRODUCT_MILAN, eax: 0x00a00f11, stepping: 1},
 		{name: "Milan-B0", pname: spb.SevProduct_SEV_PRODUCT_MILAN, eax: 0x00a00f10, stepping: 0},
 	}

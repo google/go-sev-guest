@@ -138,6 +138,7 @@ const (
 	zen5Family     = 0x1A
 	milanModel     = 0 | 1
 	genoaModel     = (1 << 4) | 1
+	sienaModel     = 0xA << 4
 	turinModel     = 2
 
 	// ReportVersion2 is set by the SNP API specification
@@ -1072,6 +1073,11 @@ func SevProductFromCpuid1Eax(eax uint32) *pb.SevProduct {
 			productName = pb.SevProduct_SEV_PRODUCT_MILAN
 		case genoaModel:
 			productName = pb.SevProduct_SEV_PRODUCT_GENOA
+		case sienaModel:
+			// Table 4 of https://www.amd.com/system/files/TechDocs/57230.pdf defines Siena as
+			// Family 19h with Extended Model Ah. AMD-SB-7033 lists CPUID 0x00AA0F02 for
+			// Bergamo and Siena.
+			productName = pb.SevProduct_SEV_PRODUCT_SIENA
 		default:
 			unknown()
 		}
@@ -1110,6 +1116,9 @@ func MaskedCpuid1EaxFromSevProduct(product *pb.SevProduct) uint32 {
 	case pb.SevProduct_SEV_PRODUCT_GENOA:
 		family = zen3zen4Family
 		model = genoaModel
+	case pb.SevProduct_SEV_PRODUCT_SIENA:
+		family = zen3zen4Family
+		model = sienaModel
 	case pb.SevProduct_SEV_PRODUCT_TURIN:
 		family = zen5Family
 		model = turinModel

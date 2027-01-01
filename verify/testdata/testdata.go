@@ -44,3 +44,15 @@ var MilanVlekBytes []byte
 //
 //go:embed attestation.bin
 var AttestationBytes []byte
+
+// SienaAttestationBytes is an attestation report (version 5) from an SEV-SNP guest on an AMD EPYC
+// 8124P (Siena, CPUID 0x00AA0F02).
+//
+//go:embed sienaattestation.bin
+var SienaAttestationBytes []byte
+
+// SienaVcekBytes is the VCEK certificate for SienaAttestationBytes as issued by the AMD KDS at
+// https://kdsintf.amd.com/vcek/v1/Genoa/.
+//
+//go:embed sienavcek.testcer
+var SienaVcekBytes []byte
