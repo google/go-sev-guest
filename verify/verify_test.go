@@ -50,6 +50,7 @@ import (
 	"github.com/google/go-sev-guest/verify/trust"
 	"github.com/google/logger"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -354,9 +355,9 @@ func TestKdsMetadataLogic(t *testing.T) {
 			options = &Options{Product: abi.DefaultSevProduct()}
 		}
 		vcekPem := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: newSigner.Vcek.Raw})
-		vcek, _, err := decodeCerts(&spb.CertificateChain{VcekCert: vcekPem, AskCert: newSigner.Ask.Raw, ArkCert: newSigner.Ark.Raw}, abi.VcekReportSigner, "", options)
+		vcek, _, err := verifyCerts(&spb.CertificateChain{VcekCert: vcekPem, AskCert: newSigner.Ask.Raw, ArkCert: newSigner.Ark.Raw}, abi.VcekReportSigner, "", options.Product, options)
 		if !test.Match(err, tc.wantErr) {
-			t.Errorf("%s: decodeCerts(...) = %+v, %v did not error as expected. Want %q", tc.name, vcek, err, tc.wantErr)
+			t.Errorf("%s: verifyCerts(...) = %+v, %v did not error as expected. Want %q", tc.name, vcek, err, tc.wantErr)
 		}
 	}
 }
@@ -719,6 +720,7 @@ func TestGetQuoteProviderVerifyProductNameSteppingMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	ereport, _ := abi.ReportCertsToProto(reportcerts)
+	ereport.Product = &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(1)}
 
 	ops := []struct {
 		name          string
@@ -734,7 +736,7 @@ func TestGetQuoteProviderVerifyProductNameSteppingMismatch(t *testing.T) {
 		{
 			name:    "no product expectation without workaround",
 			options: withProduct(nil),
-			wantErr: "0x0 is not 0x1", // decodeCerts error
+			wantErr: "0x0 is not 0x1", // verifyCerts error
 		},
 		{
 			name:          "Milan expectation without stepping, with workaround",
@@ -744,7 +746,7 @@ func TestGetQuoteProviderVerifyProductNameSteppingMismatch(t *testing.T) {
 		{
 			name:    "Milan expectation without stepping without workaround",
 			options: withProduct(&spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN}),
-			wantErr: "0x0 is not 0x1", // decodeCerts error
+			wantErr: "0x0 is not 0x1", // verifyCerts error
 		},
 		{
 			name:    "Milan-B1 expectation without workaround",
@@ -1338,7 +1340,7 @@ func FuzzSnpAttestation(f *testing.F) {
 	// The seed with an empty certificate table makes SnpAttestation fetch the VCEK from KDS. The
 	// getter returns testdata.VcekBytes for that URL and a 404 error for every other URL.
 	// The report in both seeds is version 2, which has no CPUID family/model/stepping field.
-	// When the product is unknown, SnpAttestation defaults to Milan-B1 and requests the Milan URL.
+	// SnpAttestation requests the Milan URL when no product is set.
 	getter := test.SimpleGetter(map[string][]byte{
 		kds.VCEKCertURL("Milan", report.GetChipId(), kds.DecomposeTCBVersionV0(report.GetReportedTcb())): testdata.VcekBytes,
 	})
@@ -1352,15 +1354,14 @@ func FuzzSnpAttestation(f *testing.F) {
 	emptyTable := (&abi.CertTable{}).Marshal()
 	f.Add(append(append([]byte{}, testdata.AttestationBytes...), certTable...))
 	f.Add(append(append([]byte{}, testdata.AttestationBytes...), emptyTable...))
+	options := &Options{Getter: getter, Now: now}
 
 	f.Fuzz(func(_ *testing.T, data []byte) {
 		attestation, err := abi.ReportCertsToProto(data)
 		if err != nil {
 			return
 		}
-		// SnpAttestation sets options.Product when it is nil. A shared Options would carry one
-		// input's product into the next input, so each call gets a new Options.
-		_ = SnpAttestation(attestation, &Options{Getter: getter, Now: now})
+		_ = SnpAttestation(attestation, options)
 	})
 }
 
@@ -1400,5 +1401,272 @@ func TestSnpAttestationContextRevocation(t *testing.T) {
 
 	if err := SnpAttestationContext(ctx, attestation, options); !test.Match(err, context.Canceled.Error()) {
 		t.Errorf("SnpAttestationContext() = %v, want error containing %q", err, context.Canceled.Error())
+	}
+}
+
+func TestExpectedProduct(t *testing.T) {
+	milan := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN}
+	milanB1 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(1)}
+
+	tests := []struct {
+		name       string
+		want       *spb.SevProduct
+		reported   *spb.SevProduct
+		workaround bool
+		wantResult *spb.SevProduct
+	}{
+		{name: "BothNil"},
+		{name: "WantNil", reported: milanB1, wantResult: milanB1},
+		{name: "WantNilWorkaround", reported: milanB1, workaround: true, wantResult: milan},
+		{name: "ReportedNil", want: milan, wantResult: milan},
+		{name: "WantWithoutStepping", want: milan, reported: milanB1, wantResult: milanB1},
+		{name: "WantWithoutSteppingWorkaround", want: milan, reported: milanB1, workaround: true, wantResult: milan},
+		{name: "ReportedWithoutStepping", want: milanB1, reported: milan, wantResult: milanB1},
+		{name: "MatchingProduct", want: milanB1, reported: milanB1, wantResult: milanB1},
+	}
+
+	origWorkaround := *workaroundStepping
+	t.Cleanup(func() { *workaroundStepping = origWorkaround })
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			*workaroundStepping = tc.workaround
+			want := proto.Clone(tc.want).(*spb.SevProduct)
+			reported := proto.Clone(tc.reported).(*spb.SevProduct)
+
+			got, err := expectedProduct(want, reported)
+			if err != nil {
+				t.Fatalf("expectedProduct(%v, %v) = %v, %v, want nil error", tc.want, tc.reported, got, err)
+			}
+			if !proto.Equal(got, tc.wantResult) {
+				t.Errorf("expectedProduct(%v, %v) = %v, want %v", tc.want, tc.reported, got, tc.wantResult)
+			}
+			if !proto.Equal(want, tc.want) {
+				t.Errorf("expectedProduct() mutated want to %v, want %v", want, tc.want)
+			}
+			if !proto.Equal(reported, tc.reported) {
+				t.Errorf("expectedProduct() mutated reported to %v, want %v", reported, tc.reported)
+			}
+		})
+	}
+}
+
+func TestExpectedProductErrors(t *testing.T) {
+	milanB0 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(0)}
+	milanB1 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(1)}
+	genoa := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_GENOA}
+
+	tests := []struct {
+		name       string
+		want       *spb.SevProduct
+		reported   *spb.SevProduct
+		workaround bool
+		wantErr    string
+	}{
+		{
+			name:     "NameMismatch",
+			want:     genoa,
+			reported: milanB1,
+			wantErr:  "expected product name",
+		},
+		{
+			name:     "SteppingMismatch",
+			want:     milanB0,
+			reported: milanB1,
+			wantErr:  "expected product stepping 0, got 1",
+		},
+		{
+			name:       "SteppingMismatchWorkaround",
+			want:       milanB0,
+			reported:   milanB1,
+			workaround: true,
+			wantErr:    "expected product stepping 0, got 1",
+		},
+	}
+
+	origWorkaround := *workaroundStepping
+	t.Cleanup(func() { *workaroundStepping = origWorkaround })
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			*workaroundStepping = tc.workaround
+			want := proto.Clone(tc.want).(*spb.SevProduct)
+			reported := proto.Clone(tc.reported).(*spb.SevProduct)
+
+			got, err := expectedProduct(want, reported)
+			if got != nil || !test.Match(err, tc.wantErr) {
+				t.Errorf("expectedProduct(%v, %v) = %v, %v, want nil and error containing %q", tc.want, tc.reported, got, err, tc.wantErr)
+			}
+			if !proto.Equal(want, tc.want) {
+				t.Errorf("expectedProduct() mutated want to %v, want %v", want, tc.want)
+			}
+			if !proto.Equal(reported, tc.reported) {
+				t.Errorf("expectedProduct() mutated reported to %v, want %v", reported, tc.reported)
+			}
+		})
+	}
+}
+
+func newMilanB0AttestationWithoutProduct(t *testing.T) (*spb.Attestation, map[string][]*trust.AMDRootCerts) {
+	t.Helper()
+	if !sg.UseDefaultSevGuest() {
+		t.Skip("requires test certificates")
+	}
+	signerMilanB0, err := test.DefaultTestOnlyCertChain("Milan-B0", time.Now())
+	if err != nil {
+		t.Fatalf("Setup: DefaultTestOnlyCertChain() failed: %v", err)
+	}
+	qp, roots, _, _ := testclient.GetSevQuoteProvider(test.TestCases(), &test.DeviceOptions{Now: time.Now(), Signer: signerMilanB0}, t)
+	attestation, err := sg.GetQuoteProto(qp, [64]byte{})
+	if err != nil {
+		t.Fatalf("Setup: GetQuoteProto() failed: %v", err)
+	}
+	attestation.Product = nil
+	delete(attestation.GetCertificateChain().GetExtras(), abi.ExtraPlatformInfoGUID)
+	return attestation, roots
+}
+
+func TestSnpAttestationProductValid(t *testing.T) {
+	baseAttestation, roots := newMilanB0AttestationWithoutProduct(t)
+	milan := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN}
+	milanB0 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(0)}
+
+	tests := []struct {
+		name     string
+		reported *spb.SevProduct
+		option   *spb.SevProduct
+	}{
+		{name: "NoProduct"},
+		{name: "OptionMatchesVCEK", option: milanB0},
+		{name: "ReportedMatchesVCEK", reported: milanB0},
+		{name: "OptionWithoutStepping", reported: milanB0, option: milan},
+	}
+
+	for _, disableFetching := range []bool{false, true} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("DisableCertFetching=%t/%s", disableFetching, tc.name), func(t *testing.T) {
+				attestation := proto.Clone(baseAttestation).(*spb.Attestation)
+				attestation.Product = proto.Clone(tc.reported).(*spb.SevProduct)
+				options := &Options{
+					TrustedRoots:        roots,
+					Now:                 time.Now(),
+					DisableCertFetching: disableFetching,
+					Product:             proto.Clone(tc.option).(*spb.SevProduct),
+				}
+
+				if err := SnpAttestation(attestation, options); err != nil {
+					t.Fatalf("first SnpAttestation() = %v, want nil", err)
+				}
+				if err := SnpAttestation(attestation, options); err != nil {
+					t.Errorf("second SnpAttestation() = %v, want nil", err)
+				}
+				if !proto.Equal(options.Product, tc.option) {
+					t.Errorf("SnpAttestation() mutated options.Product to %v, want %v", options.Product, tc.option)
+				}
+				if got := getProduct(attestation); !proto.Equal(got, tc.reported) {
+					t.Errorf("SnpAttestation() mutated attestation product to %v, want %v", got, tc.reported)
+				}
+			})
+		}
+	}
+}
+
+func TestSnpAttestationProductMismatch(t *testing.T) {
+	baseAttestation, roots := newMilanB0AttestationWithoutProduct(t)
+	milanB0 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(0)}
+	milanB1 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(1)}
+	genoa := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_GENOA}
+
+	tests := []struct {
+		name     string
+		reported *spb.SevProduct
+		option   *spb.SevProduct
+		wantErr  string
+	}{
+		{
+			name:    "OptionMismatchWithVCEK",
+			option:  milanB1,
+			wantErr: "0x0 is not 0x1",
+		},
+		{
+			name:     "ReportedMismatchWithVCEK",
+			reported: milanB1,
+			wantErr:  "0x0 is not 0x1",
+		},
+		{
+			name:     "OptionsNameMismatch",
+			reported: milanB0,
+			option:   genoa,
+			wantErr:  "expected product name",
+		},
+		{
+			name:     "OptionsSteppingMismatch",
+			reported: milanB1,
+			option:   milanB0,
+			wantErr:  "expected product stepping 0, got 1",
+		},
+	}
+
+	for _, disableFetching := range []bool{false, true} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("DisableCertFetching=%t/%s", disableFetching, tc.name), func(t *testing.T) {
+				attestation := proto.Clone(baseAttestation).(*spb.Attestation)
+				attestation.Product = proto.Clone(tc.reported).(*spb.SevProduct)
+				options := &Options{
+					TrustedRoots:        roots,
+					Now:                 time.Now(),
+					DisableCertFetching: disableFetching,
+					Product:             proto.Clone(tc.option).(*spb.SevProduct),
+				}
+
+				if err := SnpAttestation(attestation, options); !test.Match(err, tc.wantErr) {
+					t.Errorf("SnpAttestation() = %v, want error containing %q", err, tc.wantErr)
+				}
+				if !proto.Equal(options.Product, tc.option) {
+					t.Errorf("SnpAttestation() mutated options.Product to %v, want %v", options.Product, tc.option)
+				}
+				if got := getProduct(attestation); !proto.Equal(got, tc.reported) {
+					t.Errorf("SnpAttestation() mutated attestation product to %v, want %v", got, tc.reported)
+				}
+			})
+		}
+	}
+}
+
+func TestGetAttestationFromReportSkipsProductCheck(t *testing.T) {
+	if !sg.UseDefaultSevGuest() {
+		t.Skip("requires test certificates")
+	}
+	now := time.Now()
+	signerMilanB0, err := test.DefaultTestOnlyCertChain("Milan-B0", now)
+	if err != nil {
+		t.Fatalf("Setup: DefaultTestOnlyCertChain() failed: %v", err)
+	}
+	qp, roots, _, fakeKDS := testclient.GetSevQuoteProvider(test.TestCases(), &test.DeviceOptions{Now: now, Signer: signerMilanB0}, t)
+	base, err := sg.GetQuoteProto(qp, [64]byte{})
+	if err != nil {
+		t.Fatalf("Setup: GetQuoteProto() failed: %v", err)
+	}
+	milanB0 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(0)}
+	milanB1 := &spb.SevProduct{Name: spb.SevProduct_SEV_PRODUCT_MILAN, MachineStepping: wrapperspb.UInt32(1)}
+	options := &Options{
+		TrustedRoots: roots,
+		Now:          now,
+		Getter:       fakeKDS,
+		Product:      proto.Clone(milanB1).(*spb.SevProduct),
+	}
+
+	attestation, err := GetAttestationFromReport(base.Report, options)
+	if err != nil {
+		t.Fatalf("GetAttestationFromReport() = %v, %v, want nil error", attestation, err)
+	}
+	if !proto.Equal(options.Product, milanB1) {
+		t.Errorf("GetAttestationFromReport() mutated options.Product to %v, want %v", options.Product, milanB1)
+	}
+	if got := getProduct(attestation); !proto.Equal(got, milanB0) {
+		t.Errorf("getProduct(attestation) = %v, want %v", got, milanB0)
+	}
+	if err := SnpAttestation(attestation, options); !test.Match(err, "expected product stepping 1, got 0") {
+		t.Errorf("SnpAttestation() = %v, want error containing %q", err, "expected product stepping 1, got 0")
 	}
 }
