@@ -21,6 +21,7 @@ import (
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -765,23 +766,123 @@ func ProductCertChainURL(s abi.ReportSigner, productLine string) string {
 	return fmt.Sprintf("%s/cert_chain", productBaseURL(s, productLine))
 }
 
-// VCEKCertURL returns the AMD KDS URL for retrieving the VCEK on a given product
-// at a given TCB version. The hwid is the CHIP_ID field in an attestation report.
-func VCEKCertURL(productLine string, hwid []byte, tcb TCBVersion) string {
-	return fmt.Sprintf("%s/%s?%s",
-		productBaseURL(abi.VcekReportSigner, productLine),
-		hex.EncodeToString(hwid),
-		tcb.Values().Encode(),
-	)
+func validateProductTCB(productLine string, tcb TCBVersion) (uint8, url.Values, error) {
+	if tcb == nil {
+		return 0, nil, errors.New("tcb cannot be nil")
+	}
+	expectedVersion, err := StructVersionForProductLine(productLine)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch v := tcb.(type) {
+	case TCBVersionV0:
+		if expectedVersion != 0 {
+			return 0, nil, fmt.Errorf("product %q requires TCB StructVersion %d, got 0", productLine, expectedVersion)
+		}
+		if v.BlSpl > maxSPL {
+			return 0, nil, fmt.Errorf("invalid KDS TCB blSPL value %d, want 0-%d", v.BlSpl, maxSPL)
+		}
+		if v.TeeSpl > maxSPL {
+			return 0, nil, fmt.Errorf("invalid KDS TCB teeSPL value %d, want 0-%d", v.TeeSpl, maxSPL)
+		}
+		if v.SnpSpl > maxSPL {
+			return 0, nil, fmt.Errorf("invalid KDS TCB snpSPL value %d, want 0-%d", v.SnpSpl, maxSPL)
+		}
+		return 0, v.Values(), nil
+	case TCBVersionV1:
+		if expectedVersion != 1 {
+			return 0, nil, fmt.Errorf("product %q requires TCB StructVersion %d, got 1", productLine, expectedVersion)
+		}
+		if v.FmcSpl > maxSPL {
+			return 0, nil, fmt.Errorf("invalid KDS TCB fmcSPL value %d, want 0-%d", v.FmcSpl, maxSPL)
+		}
+		if v.BlSpl > maxSPL {
+			return 0, nil, fmt.Errorf("invalid KDS TCB blSPL value %d, want 0-%d", v.BlSpl, maxSPL)
+		}
+		if v.TeeSpl > maxSPL {
+			return 0, nil, fmt.Errorf("invalid KDS TCB teeSPL value %d, want 0-%d", v.TeeSpl, maxSPL)
+		}
+		if v.SnpSpl > maxSPL {
+			return 0, nil, fmt.Errorf("invalid KDS TCB snpSPL value %d, want 0-%d", v.SnpSpl, maxSPL)
+		}
+		return 1, v.Values(), nil
+	}
+	return 0, nil, fmt.Errorf("unsupported TCB type %T", tcb)
 }
 
-// VLEKCertURL returns the GET URL for retrieving a VLEK certificate, but without the necessary
-// CSP secret in the HTTP headers that makes the request validate to the KDS.
-func VLEKCertURL(productLine string, tcb TCBVersion) string {
+func vcekHWIDSize(structVersion uint8) (int, error) {
+	switch structVersion {
+	case 0:
+		return abi.ChipIDSize, nil
+	case 1:
+		return abi.TurinSiliconIDSize, nil
+	}
+	return 0, fmt.Errorf("unsupported TCB structVersion: %d", structVersion)
+}
+
+// vcekURLHWID validates hwid for structVersion and returns the raw bytes to encode
+// in a KDS VCEK URL. For structVersion 1 (Turin), a 64-byte attestation report
+// CHIP_ID must have zero bytes past byte 7 and is sliced to its first 8 bytes.
+func vcekURLHWID(structVersion uint8, hwid []byte) ([]byte, error) {
+	want, err := vcekHWIDSize(structVersion)
+	if err != nil {
+		return nil, err
+	}
+	if len(hwid) == want {
+		return hwid, nil
+	}
+	if structVersion == 1 {
+		if len(hwid) == abi.ChipIDSize {
+			for i, b := range hwid[abi.TurinSiliconIDSize:] {
+				if b != 0 {
+					return nil, fmt.Errorf("Turin CHIP_ID byte %d is 0x%02x, want 0", abi.TurinSiliconIDSize+i, b)
+				}
+			}
+			return hwid[:abi.TurinSiliconIDSize], nil
+		}
+		return nil, fmt.Errorf("hwid has size %d, want %d or %d", len(hwid), abi.TurinSiliconIDSize, abi.ChipIDSize)
+	}
+	return nil, fmt.Errorf("hwid has size %d, want %d", len(hwid), want)
+}
+
+// VCEKCertURL returns the AMD KDS URL for retrieving the VCEK on a given product
+// at a given TCB version. The hwid is either the raw silicon ID (64 bytes for
+// Milan and Genoa; 8 bytes for Turin) or the 64-byte CHIP_ID field from an
+// attestation report. For Turin, a 64-byte CHIP_ID must have zero bytes past
+// byte 7 and uses its first 8 bytes. Reserved SPL fields on tcb are omitted
+// from the URL query per AMD #57230 Table 13. It returns an error if
+// productLine is unknown, tcb is nil, does not match productLine's
+// structVersion, or has an out-of-range SPL value, or hwid is invalid.
+func VCEKCertURL(productLine string, hwid []byte, tcb TCBVersion) (string, error) {
+	structVersion, values, err := validateProductTCB(productLine, tcb)
+	if err != nil {
+		return "", err
+	}
+	hwidBytes, err := vcekURLHWID(structVersion, hwid)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/%s?%s",
+		productBaseURL(abi.VcekReportSigner, productLine),
+		hex.EncodeToString(hwidBytes),
+		values.Encode(),
+	), nil
+}
+
+// VLEKCertURL returns the GET URL for retrieving a VLEK certificate, without the
+// CSP secret in the HTTP headers that authenticates the request to KDS.
+// Reserved SPL fields on tcb are omitted from the URL query per AMD #57230
+// Table 13. It returns an error if productLine is unknown or tcb is nil, does
+// not match productLine's structVersion, or has an out-of-range SPL value.
+func VLEKCertURL(productLine string, tcb TCBVersion) (string, error) {
+	_, values, err := validateProductTCB(productLine, tcb)
+	if err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("%s/cert?%s",
 		productBaseURL(abi.VlekReportSigner, productLine),
-		tcb.Values().Encode(),
-	)
+		values.Encode(),
+	), nil
 }
 
 // VCEKCert represents the attestation report components represented in a KDS VCEK certificate
@@ -886,60 +987,74 @@ func ParseProductCertChainURL(kdsurl string) (string, CertFunction, error) {
 	return parsed.productLine, parsed.function, nil
 }
 
-func parseTCBURL(u *url.URL) (TCBVersionV0, error) {
+func parseTCBURL(productLine string, u *url.URL) (TCBVersion, error) {
 	values, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return TCBVersionV0{}, fmt.Errorf("invalid AMD KDS URL query %q: %v", u.RawQuery, err)
+		return nil, fmt.Errorf("invalid AMD KDS URL query %q: %v", u.RawQuery, err)
 	}
-	return ParseTCBVersionV0(values)
+	return ParseProductTCB(productLine, values)
 }
 
 // ParseVCEKCertURL returns the attestation report components represented in the given KDS VCEK
 // certificate request URL.
 func ParseVCEKCertURL(kdsurl string) (VCEKCert, error) {
-	result := VCEKCert{}
 	parsed, err := parseBaseProductURL(kdsurl)
 	if err != nil {
-		return result, err
+		return VCEKCert{}, err
 	}
 	if parsed.function != VcekCertFunction {
-		return result, fmt.Errorf("not a VCEK certificate URL: %s", kdsurl)
+		return VCEKCert{}, fmt.Errorf("not a VCEK certificate URL: %s", kdsurl)
 	}
-	result.Product = parsed.productLine // TODO(Issue#114): Remove.
-	result.ProductLine = parsed.productLine
+	structVersion, err := StructVersionForProductLine(parsed.productLine)
+	if err != nil {
+		return VCEKCert{}, err
+	}
+	want, err := vcekHWIDSize(structVersion)
+	if err != nil {
+		return VCEKCert{}, err
+	}
+	// Check encoded length before hex decoding to avoid decoding arbitrarily long paths.
+	if len(parsed.simpleURL.Path) != hex.EncodedLen(want) {
+		return VCEKCert{}, fmt.Errorf("hwid component of KDS URL has %d hex chars, want %d", len(parsed.simpleURL.Path), hex.EncodedLen(want))
+	}
 	hwid, err := hex.DecodeString(parsed.simpleURL.Path)
 	if err != nil {
-		return result, fmt.Errorf("hwid component of KDS URL is not a hex string: %q", parsed.simpleURL.Path)
+		return VCEKCert{}, fmt.Errorf("hwid component of KDS URL is not a hex string: %q", parsed.simpleURL.Path)
 	}
-	if len(hwid) != abi.ChipIDSize {
-		return result, fmt.Errorf("hwid component of KDS URL has size %d, want %d", len(hwid), abi.ChipIDSize)
+	tcb, err := parseTCBURL(parsed.productLine, parsed.simpleURL)
+	if err != nil {
+		return VCEKCert{}, err
 	}
-
-	result.HWID = hwid
-
-	result.TCB, err = parseTCBURL(parsed.simpleURL)
-	return result, err
+	return VCEKCert{
+		Product:     parsed.productLine, // TODO(Issue#114): Remove.
+		ProductLine: parsed.productLine,
+		HWID:        hwid,
+		TCB:         tcb,
+	}, nil
 }
 
 // ParseVLEKCertURL returns the attestation report components represented in the given KDS VLEK
 // certificate request URL.
 func ParseVLEKCertURL(kdsurl string) (VLEKCert, error) {
-	result := VLEKCert{}
 	parsed, err := parseBaseProductURL(kdsurl)
 	if err != nil {
-		return result, err
+		return VLEKCert{}, err
 	}
 	if parsed.function != VlekCertFunction {
-		return result, fmt.Errorf("not a VLEK certificate URL: %s", kdsurl)
+		return VLEKCert{}, fmt.Errorf("not a VLEK certificate URL: %s", kdsurl)
 	}
-	result.Product = parsed.productLine // TODO(Issue#114): Remove.
-	result.ProductLine = parsed.productLine
 	if parsed.simpleURL.Path != "cert" {
-		return result, fmt.Errorf("vlek function is %q, want 'cert'", parsed.simpleURL.Path)
+		return VLEKCert{}, fmt.Errorf("vlek function is %q, want 'cert'", parsed.simpleURL.Path)
 	}
-
-	result.TCB, err = parseTCBURL(parsed.simpleURL)
-	return result, err
+	tcb, err := parseTCBURL(parsed.productLine, parsed.simpleURL)
+	if err != nil {
+		return VLEKCert{}, err
+	}
+	return VLEKCert{
+		Product:     parsed.productLine, // TODO(Issue#114): Remove.
+		ProductLine: parsed.productLine,
+		TCB:         tcb,
+	}, nil
 }
 
 // ProductString returns the KDS product argument to use for the product associated with

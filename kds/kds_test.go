@@ -19,9 +19,11 @@ import (
 	"encoding/asn1"
 	"encoding/hex"
 	"fmt"
+	"math/rand"
 	"net/url"
 	"strings"
 	"testing"
+	"testing/quick"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-sev-guest/abi"
@@ -43,10 +45,14 @@ func TestVCEKCertURL(t *testing.T) {
 	hwid := make([]byte, abi.ChipIDSize)
 	hwid[0] = 0xfe
 	hwid[abi.ChipIDSize-1] = 0xc0
-	got := VCEKCertURL("Milan", hwid, TCBVersionV0{})
+	tcb := TCBVersionV0{}
+	got, err := VCEKCertURL("Milan", hwid, tcb)
+	if err != nil {
+		t.Fatalf("VCEKCertURL(%q, %x, %v) failed: %v", "Milan", hwid, tcb, err)
+	}
 	want := "https://kdsintf.amd.com/vcek/v1/Milan/fe0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0?blSPL=0&snpSPL=0&teeSPL=0&ucodeSPL=0"
 	if got != want {
-		t.Errorf("VCEKCertURL(\"Milan\", %v, 0) = %q, want %q", hwid, got, want)
+		t.Errorf("VCEKCertURL(%q, %x, %v) = %q, want %q", "Milan", hwid, tcb, got, want)
 	}
 }
 
@@ -142,7 +148,7 @@ func TestParseVCEKCertURL(t *testing.T) {
 	}{
 		{
 			name: "happy path",
-			url:  VCEKCertURL("Milan", hwid, TCBVersionV0{}),
+			url:  "https://kdsintf.amd.com/vcek/v1/Milan/00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000?blSPL=0&snpSPL=0&teeSPL=0&ucodeSPL=0",
 			want: func() VCEKCert {
 				c := VCEKCertProduct("Milan")
 				c.HWID = hwid
@@ -1142,5 +1148,452 @@ func TestVcekCertificateExtensions_UnsupportedStructVersion(t *testing.T) {
 	}
 	if got, err := VcekCertificateExtensions(cert); err == nil {
 		t.Errorf("VcekCertificateExtensions(Milan VCEK with structVersion 2) = %+v, nil, want error", got)
+	}
+}
+
+type unsupportedTCB struct{ TCBVersion }
+
+func TestVCEKCertURL_Products(t *testing.T) {
+	hwid64 := make([]byte, abi.ChipIDSize)
+	hwid64[0] = 0xfe
+	hwid64[abi.ChipIDSize-1] = 0xc0
+	hwid8 := []byte{0xfe, 0, 0, 0, 0, 0, 0, 0xc0}
+	turinPadded := make([]byte, abi.ChipIDSize)
+	copy(turinPadded, hwid8)
+
+	tcs := []struct {
+		name    string
+		product string
+		hwid    []byte
+		tcb     TCBVersion
+		want    string
+	}{
+		{
+			name:    "genoa_max_spl_omits_reserved",
+			product: "Genoa",
+			hwid:    hwid64,
+			tcb:     TCBVersionV0{BlSpl: 127, TeeSpl: 127, Spl4: 9, Spl5: 8, Spl6: 7, Spl7: 6, SnpSpl: 127, UcodeSpl: 255},
+			want:    "https://kdsintf.amd.com/vcek/v1/Genoa/fe0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c0?blSPL=127&snpSPL=127&teeSPL=127&ucodeSPL=255",
+		},
+		{
+			name:    "turin_8_byte_hwid_omits_reserved",
+			product: "Turin",
+			hwid:    hwid8,
+			tcb:     TCBVersionV1{FmcSpl: 127, BlSpl: 127, TeeSpl: 127, SnpSpl: 127, Spl5: 5, Spl6: 6, Spl7: 7, UcodeSpl: 255},
+			want:    "https://kdsintf.amd.com/vcek/v1/Turin/fe000000000000c0?blSPL=127&fmcSPL=127&snpSPL=127&teeSPL=127&ucodeSPL=255",
+		},
+		{
+			name:    "turin_64_byte_zero_padded_chip_id",
+			product: "Turin",
+			hwid:    turinPadded,
+			tcb:     TCBVersionV1{FmcSpl: 1, BlSpl: 2, TeeSpl: 3, SnpSpl: 4, UcodeSpl: 5},
+			want:    "https://kdsintf.amd.com/vcek/v1/Turin/fe000000000000c0?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := VCEKCertURL(tc.product, tc.hwid, tc.tcb)
+			if err != nil {
+				t.Fatalf("VCEKCertURL(%q, %x, %#v) failed: %v", tc.product, tc.hwid, tc.tcb, err)
+			}
+			if got != tc.want {
+				t.Errorf("VCEKCertURL(%q, %x, %#v) = %q, want %q", tc.product, tc.hwid, tc.tcb, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVCEKCertURL_RoundTripV0(t *testing.T) {
+	prop := func(genoa bool, hwid [abi.ChipIDSize]byte, bl, tee, snp, ucode uint8) bool {
+		product := "Milan"
+		if genoa {
+			product = "Genoa"
+		}
+		tcb := TCBVersionV0{
+			BlSpl:    bl & 0x7f,
+			TeeSpl:   tee & 0x7f,
+			SnpSpl:   snp & 0x7f,
+			UcodeSpl: ucode,
+		}
+		rawURL, err := VCEKCertURL(product, hwid[:], tcb)
+		if err != nil {
+			t.Logf("VCEKCertURL(%q, %x, %#v) failed: %v", product, hwid, tcb, err)
+			return false
+		}
+		got, err := ParseVCEKCertURL(rawURL)
+		if err != nil {
+			t.Logf("ParseVCEKCertURL(%q) failed: %v", rawURL, err)
+			return false
+		}
+		want := VCEKCert{
+			Product:     product,
+			ProductLine: product,
+			HWID:        hwid[:],
+			TCB:         tcb,
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Logf("ParseVCEKCertURL(%q) mismatch (-want +got):\n%s", rawURL, diff)
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(prop, &quick.Config{Rand: rand.New(rand.NewSource(1))}); err != nil {
+		t.Errorf("VCEKCertURL/ParseVCEKCertURL v0 round-trip failed: %v", err)
+	}
+}
+
+func TestVCEKCertURL_RoundTripV1(t *testing.T) {
+	prop := func(padded bool, hwid [abi.TurinSiliconIDSize]byte, fmc, bl, tee, snp, ucode uint8) bool {
+		tcb := TCBVersionV1{
+			FmcSpl:   fmc & 0x7f,
+			BlSpl:    bl & 0x7f,
+			TeeSpl:   tee & 0x7f,
+			SnpSpl:   snp & 0x7f,
+			UcodeSpl: ucode,
+		}
+		inputHWID := hwid[:]
+		if padded {
+			var chipID [abi.ChipIDSize]byte
+			copy(chipID[:], hwid[:])
+			inputHWID = chipID[:]
+		}
+		rawURL, err := VCEKCertURL("Turin", inputHWID, tcb)
+		if err != nil {
+			t.Logf("VCEKCertURL(%q, %x, %#v) failed: %v", "Turin", inputHWID, tcb, err)
+			return false
+		}
+		got, err := ParseVCEKCertURL(rawURL)
+		if err != nil {
+			t.Logf("ParseVCEKCertURL(%q) failed: %v", rawURL, err)
+			return false
+		}
+		want := VCEKCert{
+			Product:     "Turin",
+			ProductLine: "Turin",
+			HWID:        hwid[:],
+			TCB:         tcb,
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Logf("ParseVCEKCertURL(%q) mismatch (-want +got):\n%s", rawURL, diff)
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(prop, &quick.Config{Rand: rand.New(rand.NewSource(1))}); err != nil {
+		t.Errorf("VCEKCertURL/ParseVCEKCertURL v1 round-trip failed: %v", err)
+	}
+}
+
+func TestVLEKCertURL_RoundTripV0(t *testing.T) {
+	prop := func(genoa bool, bl, tee, snp, ucode uint8) bool {
+		product := "Milan"
+		if genoa {
+			product = "Genoa"
+		}
+		tcb := TCBVersionV0{
+			BlSpl:    bl & 0x7f,
+			TeeSpl:   tee & 0x7f,
+			SnpSpl:   snp & 0x7f,
+			UcodeSpl: ucode,
+		}
+		rawURL, err := VLEKCertURL(product, tcb)
+		if err != nil {
+			t.Logf("VLEKCertURL(%q, %#v) failed: %v", product, tcb, err)
+			return false
+		}
+		got, err := ParseVLEKCertURL(rawURL)
+		if err != nil {
+			t.Logf("ParseVLEKCertURL(%q) failed: %v", rawURL, err)
+			return false
+		}
+		want := VLEKCert{
+			Product:     product,
+			ProductLine: product,
+			TCB:         tcb,
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Logf("ParseVLEKCertURL(%q) mismatch (-want +got):\n%s", rawURL, diff)
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(prop, &quick.Config{Rand: rand.New(rand.NewSource(1))}); err != nil {
+		t.Errorf("VLEKCertURL/ParseVLEKCertURL v0 round-trip failed: %v", err)
+	}
+}
+
+func TestVLEKCertURL_RoundTripV1(t *testing.T) {
+	prop := func(fmc, bl, tee, snp, ucode uint8) bool {
+		tcb := TCBVersionV1{
+			FmcSpl:   fmc & 0x7f,
+			BlSpl:    bl & 0x7f,
+			TeeSpl:   tee & 0x7f,
+			SnpSpl:   snp & 0x7f,
+			UcodeSpl: ucode,
+		}
+		rawURL, err := VLEKCertURL("Turin", tcb)
+		if err != nil {
+			t.Logf("VLEKCertURL(%q, %#v) failed: %v", "Turin", tcb, err)
+			return false
+		}
+		got, err := ParseVLEKCertURL(rawURL)
+		if err != nil {
+			t.Logf("ParseVLEKCertURL(%q) failed: %v", rawURL, err)
+			return false
+		}
+		want := VLEKCert{
+			Product:     "Turin",
+			ProductLine: "Turin",
+			TCB:         tcb,
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Logf("ParseVLEKCertURL(%q) mismatch (-want +got):\n%s", rawURL, diff)
+			return false
+		}
+		return true
+	}
+	if err := quick.Check(prop, &quick.Config{Rand: rand.New(rand.NewSource(1))}); err != nil {
+		t.Errorf("VLEKCertURL/ParseVLEKCertURL v1 round-trip failed: %v", err)
+	}
+}
+
+func TestVCEKCertURL_Errors(t *testing.T) {
+	turinNonZeroTail := make([]byte, abi.ChipIDSize)
+	turinNonZeroTail[0] = 0xfe
+	turinNonZeroTail[8] = 0x01
+
+	tcs := []struct {
+		name    string
+		product string
+		hwid    []byte
+		tcb     TCBVersion
+	}{
+		{name: "turin_v0_tcb", product: "Turin", hwid: make([]byte, 8), tcb: TCBVersionV0{}},
+		{name: "milan_v1_tcb", product: "Milan", hwid: make([]byte, 64), tcb: TCBVersionV1{}},
+		{name: "genoa_v1_tcb", product: "Genoa", hwid: make([]byte, 64), tcb: TCBVersionV1{}},
+		{name: "nil_tcb", product: "Turin", hwid: make([]byte, 8), tcb: nil},
+		{name: "unsupported_tcb_type", product: "Turin", hwid: make([]byte, 8), tcb: unsupportedTCB{}},
+		{name: "unknown_product", product: "UnknownProduct", hwid: make([]byte, 8), tcb: TCBVersionV1{}},
+		{name: "milan_bl_spl_above_127", product: "Milan", hwid: make([]byte, 64), tcb: TCBVersionV0{BlSpl: 128}},
+		{name: "milan_tee_spl_above_127", product: "Milan", hwid: make([]byte, 64), tcb: TCBVersionV0{TeeSpl: 128}},
+		{name: "milan_snp_spl_above_127", product: "Milan", hwid: make([]byte, 64), tcb: TCBVersionV0{SnpSpl: 128}},
+		{name: "turin_fmc_spl_above_127", product: "Turin", hwid: make([]byte, 8), tcb: TCBVersionV1{FmcSpl: 128}},
+		{name: "turin_bl_spl_above_127", product: "Turin", hwid: make([]byte, 8), tcb: TCBVersionV1{BlSpl: 128}},
+		{name: "turin_tee_spl_above_127", product: "Turin", hwid: make([]byte, 8), tcb: TCBVersionV1{TeeSpl: 128}},
+		{name: "turin_snp_spl_above_127", product: "Turin", hwid: make([]byte, 8), tcb: TCBVersionV1{SnpSpl: 128}},
+		{name: "milan_8_byte_hwid", product: "Milan", hwid: make([]byte, 8), tcb: TCBVersionV0{}},
+		{name: "milan_empty_hwid", product: "Milan", hwid: nil, tcb: TCBVersionV0{}},
+		{name: "genoa_8_byte_hwid", product: "Genoa", hwid: make([]byte, 8), tcb: TCBVersionV0{}},
+		{name: "turin_empty_hwid", product: "Turin", hwid: nil, tcb: TCBVersionV1{}},
+		{name: "turin_16_byte_hwid", product: "Turin", hwid: make([]byte, 16), tcb: TCBVersionV1{}},
+		{name: "turin_nonzero_chip_id_tail", product: "Turin", hwid: turinNonZeroTail, tcb: TCBVersionV1{}},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := VCEKCertURL(tc.product, tc.hwid, tc.tcb); err == nil { // if NO error
+				t.Errorf("VCEKCertURL(%q, %x, %#v) = %q, nil, want error", tc.product, tc.hwid, tc.tcb, got)
+			}
+		})
+	}
+}
+
+func TestVLEKCertURL(t *testing.T) {
+	tcs := []struct {
+		name    string
+		product string
+		tcb     TCBVersion
+		want    string
+	}{
+		{
+			name:    "milan",
+			product: "Milan",
+			tcb:     TCBVersionV0{BlSpl: 2, TeeSpl: 3, Spl4: 9, SnpSpl: 4, UcodeSpl: 5},
+			want:    "https://kdsintf.amd.com/vlek/v1/Milan/cert?blSPL=2&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name:    "genoa",
+			product: "Genoa",
+			tcb:     TCBVersionV0{BlSpl: 127, TeeSpl: 127, SnpSpl: 127, UcodeSpl: 255},
+			want:    "https://kdsintf.amd.com/vlek/v1/Genoa/cert?blSPL=127&snpSPL=127&teeSPL=127&ucodeSPL=255",
+		},
+		{
+			name:    "turin",
+			product: "Turin",
+			tcb:     TCBVersionV1{FmcSpl: 1, BlSpl: 2, TeeSpl: 3, SnpSpl: 4, Spl5: 9, UcodeSpl: 5},
+			want:    "https://kdsintf.amd.com/vlek/v1/Turin/cert?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := VLEKCertURL(tc.product, tc.tcb)
+			if err != nil {
+				t.Fatalf("VLEKCertURL(%q, %#v) failed: %v", tc.product, tc.tcb, err)
+			}
+			if got != tc.want {
+				t.Errorf("VLEKCertURL(%q, %#v) = %q, want %q", tc.product, tc.tcb, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVLEKCertURL_Errors(t *testing.T) {
+	tcs := []struct {
+		name    string
+		product string
+		tcb     TCBVersion
+	}{
+		{name: "nil_tcb", product: "Turin", tcb: nil},
+		{name: "unsupported_tcb_type", product: "Turin", tcb: unsupportedTCB{}},
+		{name: "unknown_product", product: "UnknownProduct", tcb: TCBVersionV1{}},
+		{name: "turin_v0_tcb", product: "Turin", tcb: TCBVersionV0{}},
+		{name: "milan_v1_tcb", product: "Milan", tcb: TCBVersionV1{}},
+		{name: "turin_fmc_spl_above_127", product: "Turin", tcb: TCBVersionV1{FmcSpl: 128}},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := VLEKCertURL(tc.product, tc.tcb); err == nil { // if NO error
+				t.Errorf("VLEKCertURL(%q, %#v) = %q, nil, want error", tc.product, tc.tcb, got)
+			}
+		})
+	}
+}
+
+func TestParseVCEKCertURL_Turin(t *testing.T) {
+	rawURL := "https://kdsintf.amd.com/vcek/v1/Turin/fe000000000000c0?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5"
+	got, err := ParseVCEKCertURL(rawURL)
+	if err != nil {
+		t.Fatalf("ParseVCEKCertURL(%q) failed: %v", rawURL, err)
+	}
+	want := VCEKCert{
+		Product:     "Turin",
+		ProductLine: "Turin",
+		HWID:        []byte{0xfe, 0, 0, 0, 0, 0, 0, 0xc0},
+		TCB: TCBVersionV1{
+			FmcSpl:   1,
+			BlSpl:    2,
+			TeeSpl:   3,
+			SnpSpl:   4,
+			UcodeSpl: 5,
+		},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("ParseVCEKCertURL(%q) mismatch (-want +got):\n%s", rawURL, diff)
+	}
+}
+
+func TestParseVCEKCertURL_ProductErrors(t *testing.T) {
+	tcs := []struct {
+		name string
+		url  string
+	}{
+		{
+			name: "milan_with_fmc_spl",
+			url:  "https://kdsintf.amd.com/vcek/v1/Milan/00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name: "genoa_with_fmc_spl",
+			url:  "https://kdsintf.amd.com/vcek/v1/Genoa/00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name: "turin_64_byte_hwid",
+			url:  "https://kdsintf.amd.com/vcek/v1/Turin/00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name: "milan_8_byte_hwid",
+			url:  "https://kdsintf.amd.com/vcek/v1/Milan/0102030405060708?blSPL=1&snpSPL=2&teeSPL=3&ucodeSPL=4",
+		},
+		{
+			name: "turin_non_hex_hwid",
+			url:  "https://kdsintf.amd.com/vcek/v1/Turin/zzzzzzzzzzzzzzzz?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name: "turin_missing_fmc_spl",
+			url:  "https://kdsintf.amd.com/vcek/v1/Turin/fe000000000000c0?blSPL=2&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name: "unknown_product",
+			url:  "https://kdsintf.amd.com/vcek/v1/Unknown/fe000000000000c0?blSPL=0&snpSPL=0&teeSPL=0&ucodeSPL=0",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := ParseVCEKCertURL(tc.url); err == nil { // if NO error
+				t.Errorf("ParseVCEKCertURL(%q) = %+v, nil, want error", tc.url, got)
+			}
+		})
+	}
+}
+
+func TestParseVLEKCertURL_Products(t *testing.T) {
+	tcs := []struct {
+		name string
+		url  string
+		want VLEKCert
+	}{
+		{
+			name: "milan",
+			url:  "https://kdsintf.amd.com/vlek/v1/Milan/cert?blSPL=2&snpSPL=4&teeSPL=3&ucodeSPL=5",
+			want: VLEKCert{
+				Product:     "Milan",
+				ProductLine: "Milan",
+				TCB:         TCBVersionV0{BlSpl: 2, TeeSpl: 3, SnpSpl: 4, UcodeSpl: 5},
+			},
+		},
+		{
+			name: "genoa",
+			url:  "https://kdsintf.amd.com/vlek/v1/Genoa/cert?blSPL=2&snpSPL=4&teeSPL=3&ucodeSPL=5",
+			want: VLEKCert{
+				Product:     "Genoa",
+				ProductLine: "Genoa",
+				TCB:         TCBVersionV0{BlSpl: 2, TeeSpl: 3, SnpSpl: 4, UcodeSpl: 5},
+			},
+		},
+		{
+			name: "turin",
+			url:  "https://kdsintf.amd.com/vlek/v1/Turin/cert?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+			want: VLEKCert{
+				Product:     "Turin",
+				ProductLine: "Turin",
+				TCB:         TCBVersionV1{FmcSpl: 1, BlSpl: 2, TeeSpl: 3, SnpSpl: 4, UcodeSpl: 5},
+			},
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseVLEKCertURL(tc.url)
+			if err != nil {
+				t.Fatalf("ParseVLEKCertURL(%q) failed: %v", tc.url, err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ParseVLEKCertURL(%q) mismatch (-want +got):\n%s", tc.url, diff)
+			}
+		})
+	}
+}
+
+func TestParseVLEKCertURL_Errors(t *testing.T) {
+	tcs := []struct {
+		name string
+		url  string
+	}{
+		{
+			name: "milan_with_fmc_spl",
+			url:  "https://kdsintf.amd.com/vlek/v1/Milan/cert?blSPL=2&fmcSPL=1&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name: "turin_missing_fmc_spl",
+			url:  "https://kdsintf.amd.com/vlek/v1/Turin/cert?blSPL=2&snpSPL=4&teeSPL=3&ucodeSPL=5",
+		},
+		{
+			name: "unknown_product",
+			url:  "https://kdsintf.amd.com/vlek/v1/Unknown/cert?blSPL=0&snpSPL=0&teeSPL=0&ucodeSPL=0",
+		},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := ParseVLEKCertURL(tc.url); err == nil { // if NO error
+				t.Errorf("ParseVLEKCertURL(%q) = %+v, nil, want error", tc.url, got)
+			}
+		})
 	}
 }
